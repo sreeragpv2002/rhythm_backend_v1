@@ -2,40 +2,12 @@ from typing import Any
 
 from fastapi import APIRouter, Query
 
+from app.api.v1.endpoints.home import format_home_item
 from app.models.home import HomeItem
 from app.models.search import PlaylistsListResponse, SearchResponse, SearchResults, SongsListResponse
-from app.services.ytmusic_service import extract_image_url, ytmusic_service
+from app.services.ytmusic_service import ytmusic_service
 
 router = APIRouter()
-
-
-def _to_home_item(item: dict[str, Any], default_type: str = "song") -> HomeItem:
-    """Converts a normalized or raw search result item to a HomeItem."""
-    name = item.get("name") or item.get("title") or item.get("artist") or ""
-    image_url = extract_image_url(
-        item.get("image_url") or item.get("image") or item.get("thumbnails") or item.get("thumbnail")
-    )
-    item_type = item.get("type") or default_type
-
-    subtitle = item.get("subtitle")
-    if not subtitle:
-        subtitle = (
-            item.get("description")
-            or item.get("artist")
-            or item.get("author")
-            or None
-        )
-
-    return HomeItem(
-        id=str(item.get("id") or item.get("videoId") or item.get("browseId") or ""),
-        name=name,
-        title=name,
-        image=image_url,
-        image_url=image_url,
-        type=item_type,
-        subtitle=subtitle,
-        language=item.get("language"),
-    )
 
 
 def _section_to_items(section: Any, default_type: str) -> list[HomeItem]:
@@ -46,7 +18,7 @@ def _section_to_items(section: Any, default_type: str) -> list[HomeItem]:
         results = section
     else:
         return []
-    return [_to_home_item(r, default_type) for r in results if isinstance(r, dict)]
+    return [format_home_item(r, default_type) for r in results if isinstance(r, dict)]
 
 
 @router.get("", response_model=SearchResponse, summary="Universal Search")
@@ -91,7 +63,7 @@ async def search_songs(
     - Results are cached for 1 day.
     """
     raw = await ytmusic_service.search_songs(query=query, limit=limit, language=language)
-    songs = [_to_home_item(item, "song") for item in raw]
+    songs = [format_home_item(item, "song") for item in raw]
     return SongsListResponse(
         success=True,
         query=query,
@@ -114,7 +86,7 @@ async def search_playlists(
     - Results are cached for 1 day.
     """
     raw = await ytmusic_service.search_playlists(query=query, limit=limit, language=language)
-    playlists = [_to_home_item(item, "playlist") for item in raw]
+    playlists = [format_home_item(item, "playlist") for item in raw]
     return PlaylistsListResponse(
         success=True,
         query=query,

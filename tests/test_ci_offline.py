@@ -41,6 +41,10 @@ class TestCIOffline(unittest.TestCase):
             "/api/v1/favorites",
             "/api/v1/favorites/{song_id}",
             "/api/v1/favorites/check",
+            "/api/v1/search",
+            "/api/v1/search/songs",
+            "/api/v1/search/playlists",
+            "/api/v1/unplayable-songs",
             "/api/v1/user-playlists",
             "/api/v1/user-playlists/{playlist_id}",
             "/api/v1/user-playlists/{playlist_id}/songs",
@@ -228,6 +232,226 @@ class TestCIOffline(unittest.TestCase):
         # Test clean artist
         self.assertEqual(clean_artist_for_search("Justin Prabhakaran - Topic"), "Justin Prabhakaran")
         self.assertEqual(clean_artist_for_search("Saregama Malayalam VEVO"), "Saregama")
+
+    def test_search_songs_schema_and_url_populated(self):
+        mock_results = [
+            {
+                "id": "-76FUKpIz_g",
+                "name": 'Minnalvala (From "Narivetta")',
+                "title": 'Minnalvala (From "Narivetta")',
+                "type": "song",
+                "image": "https://example.com/thumb.jpg",
+                "image_url": "https://example.com/thumb.jpg",
+                "subtitle": "Jakes Bejoy, Sid Sriram",
+                "artist": "Jakes Bejoy, Sid Sriram",
+                "duration": 225,
+                "duration_formatted": "3:45",
+                "url": "https://music.youtube.com/watch?v=-76FUKpIz_g",
+            }
+        ]
+        with patch("app.services.ytmusic_service.ytmusic_service.search_songs", return_value=mock_results):
+            res = self.client.get("/api/v1/search/songs?query=top+trending&limit=20")
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertTrue(body.get("success"))
+            self.assertEqual(body.get("total"), 1)
+            song = body["songs"][0]
+            self.assertEqual(song["id"], "-76FUKpIz_g")
+            self.assertEqual(song["url"], "https://music.youtube.com/watch?v=-76FUKpIz_g")
+            self.assertEqual(song["artist"], "Jakes Bejoy, Sid Sriram")
+            self.assertEqual(song["duration"], 225)
+            self.assertIsNone(song["stream_url"])
+            self.assertIsNone(song["download_url"])
+
+    def test_unplayable_songs_auth_and_validation(self):
+        # Missing Authorization header -> 401
+        res = self.client.post(
+            "/api/v1/unplayable-songs",
+            json={"song_id": "iHsObIWkM-s", "reason": "403"},
+        )
+        self.assertEqual(res.status_code, 401)
+
+        # Malformed Authorization header -> 401
+        res = self.client.post(
+            "/api/v1/unplayable-songs",
+            headers={"Authorization": "Basic abc123"},
+            json={"song_id": "iHsObIWkM-s", "reason": "403"},
+        )
+        self.assertEqual(res.status_code, 401)
+
+        # Invalid Firebase token -> 401
+        from firebase_admin import auth as fb_auth
+
+        with patch(
+            "app.api.v1.endpoints.unplayable_songs.verify_firebase_token",
+            side_effect=fb_auth.InvalidIdTokenError("bad token"),
+        ):
+            res = self.client.post(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer bad-token"},
+                json={"song_id": "iHsObIWkM-s", "reason": "403"},
+            )
+            self.assertEqual(res.status_code, 401)
+
+        # Valid token, mismatched user_id -> 401
+        with patch(
+            "app.api.v1.endpoints.unplayable_songs.verify_firebase_token",
+            return_value={"uid": "user_real"},
+        ):
+            res = self.client.post(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer valid-token"},
+                json={"user_id": "user_other", "song_id": "iHsObIWkM-s", "reason": "403"},
+            )
+            self.assertEqual(res.status_code, 401)
+
+            # Empty song_id -> 400
+            res = self.client.post(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer valid-token"},
+                json={"song_id": "   ", "reason": "403"},
+            )
+            self.assertEqual(res.status_code, 400)
+
+            # Invalid path chars in song_id -> 400
+            res = self.client.post(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer valid-token"},
+                json={"song_id": "../secret", "reason": "403"},
+            )
+            self.assertEqual(res.status_code, 400)
+
+            # Missing/empty reason -> 400
+            res = self.client.post(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer valid-token"},
+                json={"song_id": "iHsObIWkM-s", "reason": ""},
+            )
+            self.assertEqual(res.status_code, 400)
+
+            # User not found -> 404
+            with patch("app.services.unplayable_song_service.verify_user_exists", return_value=False):
+                res = self.client.post(
+                    "/api/v1/unplayable-songs",
+                    headers={"Authorization": "Bearer valid-token"},
+                    json={"user_id": "user_real", "song_id": "iHsObIWkM-s", "reason": "403"},
+                )
+                self.assertEqual(res.status_code, 404)
+
+    def test_unplayable_songs_create_duplicate_and_server_error(self):
+        mock_db = MagicMock()
+        user_doc_ref = MagicMock()
+        agg_doc_ref = MagicMock()
+
+        def collection_side_effect(name):
+            col = MagicMock()
+            if name == "users":
+                col.document.return_value.collection.return_value.document.return_value = user_doc_ref
+            elif name == "unplayable_songs":
+                col.document.return_value = agg_doc_ref
+            return col
+
+        mock_db.collection.side_effect = collection_side_effect
+
+        # 1. First report -> 201 Created, duplicate=False
+        user_doc_ref.get.return_value.exists = False
+        with (
+            patch("app.api.v1.endpoints.unplayable_songs.verify_firebase_token", return_value={"uid": "user_123"}),
+            patch("app.services.unplayable_song_service.verify_user_exists", return_value=True),
+            patch("app.services.ytmusic_service.ytmusic_service.get_song_by_id", return_value=None),
+            patch("core.firebase.get_firestore_db", return_value=mock_db),
+        ):
+            res = self.client.post(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer valid-token"},
+                json={
+                    "user_id": "user_123",
+                    "song_id": "iHsObIWkM-s",
+                    "reason": "YoutubeExplodeException: Video returned 403",
+                    "platform": "android",
+                },
+            )
+            self.assertEqual(res.status_code, 201)
+            body = res.json()
+            self.assertTrue(body["success"])
+            self.assertFalse(body["duplicate"])
+            self.assertEqual(body["data"]["song_id"], "iHsObIWkM-s")
+            self.assertEqual(body["data"]["user_id"], "user_123")
+            self.assertEqual(body["data"]["reason"], "YoutubeExplodeException: Video returned 403")
+            self.assertTrue(body["data"]["reported_at"])
+            user_doc_ref.set.assert_called_once()
+            agg_doc_ref.set.assert_called_once()
+
+        # 2. Duplicate report -> 200 OK, duplicate=True, no extra writes
+        user_doc_ref.set.reset_mock()
+        agg_doc_ref.set.reset_mock()
+        user_doc_ref.get.return_value.exists = True
+        user_doc_ref.get.return_value.to_dict.return_value = {
+            "song_id": "iHsObIWkM-s",
+            "user_id": "user_123",
+            "reason": "YoutubeExplodeException: Video returned 403",
+            "reported_at": "2026-12-15T10:00:00Z",
+        }
+        with (
+            patch("app.api.v1.endpoints.unplayable_songs.verify_firebase_token", return_value={"uid": "user_123"}),
+            patch("app.services.unplayable_song_service.verify_user_exists", return_value=True),
+            patch("app.services.ytmusic_service.ytmusic_service.get_song_by_id", return_value=None),
+            patch("core.firebase.get_firestore_db", return_value=mock_db),
+        ):
+            res = self.client.post(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer valid-token"},
+                json={
+                    "song_id": "iHsObIWkM-s",
+                    "reason": "YoutubeExplodeException: Video returned 403",
+                },
+            )
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertTrue(body["success"])
+            self.assertTrue(body["duplicate"])
+            user_doc_ref.set.assert_not_called()
+            agg_doc_ref.set.assert_not_called()
+
+        # 3. Unexpected storage failure -> 500
+        with (
+            patch("app.api.v1.endpoints.unplayable_songs.verify_firebase_token", return_value={"uid": "user_123"}),
+            patch("app.services.unplayable_song_service.verify_user_exists", return_value=True),
+            patch("app.services.ytmusic_service.ytmusic_service.get_song_by_id", return_value=None),
+            patch("app.services.unplayable_song_service.save_unplayable_song_report", side_effect=RuntimeError("DB down")),
+        ):
+            res = self.client.post(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer valid-token"},
+                json={"song_id": "iHsObIWkM-s", "reason": "403"},
+            )
+            self.assertEqual(res.status_code, 500)
+
+        # 4. List reported unplayable songs -> 200
+        with (
+            patch("app.api.v1.endpoints.unplayable_songs.verify_firebase_token", return_value={"uid": "user_123"}),
+            patch("app.services.unplayable_song_service.verify_user_exists", return_value=True),
+            patch(
+                "app.services.unplayable_song_service.get_unplayable_songs",
+                return_value=[
+                    {
+                        "song_id": "iHsObIWkM-s",
+                        "user_id": "user_123",
+                        "reason": "403",
+                        "reported_at": "2026-12-15T10:00:00Z",
+                    }
+                ],
+            ),
+        ):
+            res = self.client.get(
+                "/api/v1/unplayable-songs",
+                headers={"Authorization": "Bearer valid-token"},
+            )
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertTrue(body["success"])
+            self.assertEqual(body["total"], 1)
+            self.assertEqual(body["data"][0]["song_id"], "iHsObIWkM-s")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 import os
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 # Set gRPC DNS resolver to native to avoid c-ares DNS timeouts on Linux
@@ -444,3 +444,104 @@ def is_song_favorited(user_id: str, song_id: str) -> bool:
     db = get_firestore_db()
     song_ref = db.collection("users").document(user_id).collection("playlists").document("favorites").collection("songs").document(str(song_id))
     return song_ref.get().exists
+
+
+def verify_firebase_token(id_token: str) -> dict[str, Any]:
+    """
+    Verifies a Firebase ID Bearer token using Firebase Admin SDK and returns decoded claims.
+    """
+    initialize_firebase()
+    return auth.verify_id_token(id_token)
+
+
+def _format_unplayable_record(data: dict[str, Any], song_id: str, user_id: str) -> dict[str, Any]:
+    """Formats a Firestore unplayable-song document into a serializable dictionary."""
+    result = dict(data)
+    result["song_id"] = str(result.get("song_id") or song_id)
+    result["user_id"] = str(result.get("user_id") or user_id)
+    if result.get("reported_at") is not None:
+        result["reported_at"] = _format_timestamp(result["reported_at"])
+    else:
+        result["reported_at"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    if result.get("updated_at") is not None:
+        result["updated_at"] = _format_timestamp(result["updated_at"])
+    return result
+
+
+def save_unplayable_song_report(
+    user_id: str,
+    song_id: str,
+    reason: str,
+    title: str | None = None,
+    artist: str | None = None,
+    error_message: str | None = None,
+    platform: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """
+    Saves an unplayable song report in Firestore under:
+    users/{user_id}/unplayable_songs/{song_id}
+    and updates the aggregate counter under unplayable_songs/{song_id}.
+
+    Prevents duplicate reports per user+song by returning the existing record
+    with is_duplicate=True when already reported.
+    """
+    db = get_firestore_db()
+    doc_ref = db.collection("users").document(user_id).collection("unplayable_songs").document(str(song_id))
+    existing_doc = doc_ref.get()
+    if existing_doc.exists:
+        existing_data = existing_doc.to_dict() or {}
+        return _format_unplayable_record(existing_data, song_id=str(song_id), user_id=user_id), True
+
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    report_data: dict[str, Any] = {
+        "song_id": str(song_id),
+        "user_id": user_id,
+        "reason": reason,
+        "reported_at": firestore.SERVER_TIMESTAMP,
+        "updated_at": firestore.SERVER_TIMESTAMP,
+    }
+    if title:
+        report_data["title"] = title
+    if artist:
+        report_data["artist"] = artist
+    if error_message:
+        report_data["error_message"] = error_message
+    if platform:
+        report_data["platform"] = platform
+
+    doc_ref.set(report_data)
+
+    # Update global aggregate document for monitoring most-reported unplayable tracks
+    agg_ref = db.collection("unplayable_songs").document(str(song_id))
+    agg_data: dict[str, Any] = {
+        "song_id": str(song_id),
+        "last_reason": reason,
+        "last_reported_at": firestore.SERVER_TIMESTAMP,
+        "report_count": firestore.Increment(1),
+    }
+    if title:
+        agg_data["title"] = title
+    if artist:
+        agg_data["artist"] = artist
+    agg_ref.set(agg_data, merge=True)
+
+    result = dict(report_data)
+    result["reported_at"] = now_iso
+    result["updated_at"] = now_iso
+    return result, False
+
+
+def get_unplayable_songs(user_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    """
+    Retrieves unplayable song reports submitted by a user ordered by reported_at descending.
+    """
+    db = get_firestore_db()
+    col_ref = db.collection("users").document(user_id).collection("unplayable_songs")
+    query = col_ref.order_by("reported_at", direction=firestore.Query.DESCENDING).limit(limit)
+    docs = query.stream()
+
+    items: list[dict[str, Any]] = []
+    for doc in docs:
+        data = doc.to_dict() or {}
+        items.append(_format_unplayable_record(data, song_id=doc.id, user_id=user_id))
+    return items

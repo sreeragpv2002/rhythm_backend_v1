@@ -60,6 +60,8 @@ def format_home_item(item: dict[str, Any], default_type: str = "song", rank: int
             subtitle = artist_name
         elif "author" in item and isinstance(item["author"], str):
             subtitle = item["author"]
+        elif "description" in item and isinstance(item["description"], str):
+            subtitle = item["description"]
 
     if not artist_name:
         artist_name = subtitle
@@ -91,6 +93,8 @@ def format_home_item(item: dict[str, Any], default_type: str = "song", rank: int
         duration=item.get("duration"),
         duration_formatted=item.get("duration_formatted"),
         url=url,
+        stream_url=item.get("stream_url"),
+        download_url=item.get("download_url"),
     )
 
 
