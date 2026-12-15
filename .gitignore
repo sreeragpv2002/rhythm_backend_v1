@@ -44,3 +44,4 @@ htmlcov/
 *.log
 scratch/
 .system_generated/
+media/

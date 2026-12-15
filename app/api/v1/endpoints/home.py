@@ -1,11 +1,12 @@
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 
 from app.models.categories import find_category_by_id, get_all_categories_data
 from app.models.home import CategoryExploreResponse, HomeData, HomeItem, HomeResponse
 from app.models.language import LANGUAGE_METADATA
+from app.services.cdn_stream_service import build_mp3_endpoint_url, get_public_base_url
 from app.services.ytmusic_service import extract_image_url, ytmusic_service
 from core.firebase import get_recent_plays, get_user_languages, verify_user_exists
 
@@ -34,7 +35,12 @@ def format_language_item(lang: str) -> HomeItem:
     )
 
 
-def format_home_item(item: dict[str, Any], default_type: str = "song", rank: int | None = None) -> HomeItem:
+def format_home_item(
+    item: dict[str, Any],
+    default_type: str = "song",
+    rank: int | None = None,
+    base_url: str | None = None,
+) -> HomeItem:
     """
     Normalizes any raw item (song, playlist, album, artist) into a consistent HomeItem card.
     Directly playable for songs, and includes rank metadata for charts.
@@ -79,6 +85,10 @@ def format_home_item(item: dict[str, Any], default_type: str = "song", rank: int
         elif item_type in ("album", "artist"):
             url = f"https://music.youtube.com/browse/{item_id}"
 
+    mp3_url = item.get("mp3") or item.get("stream_url")
+    if item_type == "song" and item_id and base_url:
+        mp3_url = build_mp3_endpoint_url(item_id, base_url=base_url)
+
     return HomeItem(
         id=item_id,
         name=name,
@@ -93,14 +103,15 @@ def format_home_item(item: dict[str, Any], default_type: str = "song", rank: int
         duration=item.get("duration"),
         duration_formatted=item.get("duration_formatted"),
         url=url,
-        mp3=item.get("mp3") or item.get("stream_url"),
-        stream_url=item.get("stream_url") or item.get("mp3"),
-        download_url=item.get("download_url") or item.get("mp3"),
+        mp3=mp3_url,
+        stream_url=item.get("stream_url") or mp3_url,
+        download_url=item.get("download_url") or mp3_url,
     )
 
 
 @router.get("", response_model=HomeResponse, summary="Get Complete Home Screen Data")
 async def get_home_data(
+    request: Request,
     user_id: str = Query(..., description="Firebase User ID (required)"),
     limit: int = Query(10, ge=1, le=50, description="Number of items per section (1-50)")
 ):
@@ -157,9 +168,10 @@ async def get_home_data(
     formatted_languages = [format_language_item(lang) for lang in user_languages]
 
     # 6. Format top charts with ranking numbers (#1, #2, #3, ...)
+    base_url = get_public_base_url(request)
     raw_charts = yt_sections.get("top_charts", [])
     formatted_top_charts = [
-        format_home_item(item, "song", rank=idx + 1)
+        format_home_item(item, "song", rank=idx + 1, base_url=base_url)
         for idx, item in enumerate(raw_charts)
     ]
 
@@ -168,26 +180,26 @@ async def get_home_data(
         user_languages=user_languages,
         languages=formatted_languages,
         # Section 3: Recently Played
-        recent_plays=[format_home_item(i, "song") for i in (recent_plays or [])],
+        recent_plays=[format_home_item(i, "song", base_url=base_url) for i in (recent_plays or [])],
         # Section 4: Quick Picks For You
-        quick_picks=[format_home_item(i, "song") for i in (quick_picks_raw or [])],
+        quick_picks=[format_home_item(i, "song", base_url=base_url) for i in (quick_picks_raw or [])],
         # Section 5: Trending Songs
-        trending_songs=[format_home_item(i, "song") for i in yt_sections.get("trending_songs", [])],
+        trending_songs=[format_home_item(i, "song", base_url=base_url) for i in yt_sections.get("trending_songs", [])],
         # Section 6: New Malayalam Releases
-        new_malayalam_releases=[format_home_item(i, "song") for i in yt_sections.get("new_malayalam_releases", [])],
+        new_malayalam_releases=[format_home_item(i, "song", base_url=base_url) for i in yt_sections.get("new_malayalam_releases", [])],
         # Section 7: Top Charts
         top_charts=formatted_top_charts,
         # Section 8: Featured Playlists
-        featured_playlists=[format_home_item(i, "playlist") for i in yt_sections.get("featured_playlists", [])],
+        featured_playlists=[format_home_item(i, "playlist", base_url=base_url) for i in yt_sections.get("featured_playlists", [])],
         # Section 9: Mood & Genres
         mood_and_genres=get_all_categories_data(),
         # Section 10: Trending Albums
-        trending_albums=[format_home_item(i, "album") for i in yt_sections.get("trending_albums", [])],
+        trending_albums=[format_home_item(i, "album", base_url=base_url) for i in yt_sections.get("trending_albums", [])],
         # Section 11: Popular Artists
-        popular_artists=[format_home_item(i, "artist") for i in yt_sections.get("popular_artists", [])],
-        top_artists=[format_home_item(i, "artist") for i in yt_sections.get("top_artists", [])],
+        popular_artists=[format_home_item(i, "artist", base_url=base_url) for i in yt_sections.get("popular_artists", [])],
+        top_artists=[format_home_item(i, "artist", base_url=base_url) for i in yt_sections.get("top_artists", [])],
         # Section 12: Old Is Gold
-        old_is_gold=[format_home_item(i, "song") for i in yt_sections.get("old_is_gold", [])],
+        old_is_gold=[format_home_item(i, "song", base_url=base_url) for i in yt_sections.get("old_is_gold", [])],
     )
 
     return HomeResponse(success=True, data=home_data)
@@ -195,6 +207,7 @@ async def get_home_data(
 
 @router.get("/category/{category_id}", response_model=CategoryExploreResponse, summary="Get Category Songs and Playlists")
 async def get_category_content(
+    request: Request,
     category_id: str,
     limit: int = Query(20, ge=1, le=50, description="Number of items to fetch (1-50)")
 ):
@@ -210,10 +223,11 @@ async def get_category_content(
         )
 
     content = await ytmusic_service.fetch_category_content(query=category.query, limit=limit)
+    base_url = get_public_base_url(request)
 
     return CategoryExploreResponse(
         success=True,
         category=category,
-        songs=[format_home_item(s, "song") for s in content.get("songs", [])],
-        playlists=[format_home_item(p, "playlist") for p in content.get("playlists", [])],
+        songs=[format_home_item(s, "song", base_url=base_url) for s in content.get("songs", [])],
+        playlists=[format_home_item(p, "playlist", base_url=base_url) for p in content.get("playlists", [])],
     )

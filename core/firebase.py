@@ -109,7 +109,7 @@ def save_recent_play(user_id: str, song_data: dict[str, Any]) -> dict[str, Any]:
         **song_data,
         "played_at": firestore.SERVER_TIMESTAMP,
     }
-    for temp_field in ("mp3", "stream_url", "download_url", "download_urls"):
+    for temp_field in ("mp3", "direct_url", "stream_url", "download_url", "download_urls"):
         data_to_store.pop(temp_field, None)
 
     doc_ref.set(data_to_store, merge=True)
@@ -364,7 +364,7 @@ def add_song_to_playlist(user_id: str, playlist_id: str, song_data: dict[str, An
         "id": str(song_id),
         "added_at": firestore.SERVER_TIMESTAMP,
     }
-    for temp_field in ("mp3", "stream_url", "download_url", "download_urls"):
+    for temp_field in ("mp3", "direct_url", "stream_url", "download_url", "download_urls"):
         data_to_store.pop(temp_field, None)
     song_ref.set(data_to_store, merge=True)
 

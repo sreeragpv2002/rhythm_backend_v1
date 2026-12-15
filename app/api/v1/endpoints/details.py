@@ -1,10 +1,19 @@
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Path, Query, status
+from fastapi import APIRouter, HTTPException, Path, Query, Request, status
+from fastapi.responses import FileResponse
 
 from app.api.v1.endpoints.home import extract_image_url, format_home_item
 from app.models.details import StreamData, StreamResponse, UnifiedDetailsResponse
+from app.services.cdn_stream_service import (
+    build_mp3_endpoint_url,
+    cdn_stream_service,
+    extract_youtube_video_id,
+    get_public_base_url,
+)
+from app.services.media_service import media_service
 from app.services.ytmusic_service import ytmusic_service
+from core.config import settings
 
 router = APIRouter()
 
@@ -32,7 +41,10 @@ def normalize_type(raw_type: str) -> str:
     return canonical
 
 
-def format_details_response(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+def format_details_response(
+    entity_type: str,
+    data: dict[str, Any],
+) -> dict[str, Any]:
     """
     Enriches entity data with top-level high-res image_url and formats nested song lists.
     """
@@ -40,10 +52,10 @@ def format_details_response(entity_type: str, data: dict[str, Any]) -> dict[str,
     if "image" in result:
         result["image_url"] = extract_image_url(result["image"])
 
-    # For songs: format suggested_songs into clean HomeItem cards
+    # For songs: format suggested_songs into clean HomeItem cards (without stream/mp3 URLs)
     if entity_type == "song" and "suggested_songs" in result:
         formatted_suggestions = [
-            format_home_item(s, "song").model_dump()
+            format_home_item(s, "song").model_dump(exclude={"mp3", "stream_url", "download_url"})
             for s in result.get("suggested_songs", [])
         ]
         result["suggested_songs"] = formatted_suggestions
@@ -82,7 +94,7 @@ async def fetch_details(
     user_id: str | None = None,
     limit: int = 10,
     song_count: int = 10,
-    album_count: int = 10
+    album_count: int = 10,
 ) -> dict[str, Any]:
     canonical_type = normalize_type(entity_type)
 
@@ -93,27 +105,7 @@ async def fetch_details(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Song with ID '{entity_id}' not found on YouTube Music"
             )
-        # Enrich with Direct CDN audio stream (JioSaavn CDN / MP3 / M4A)
-        from app.services.cdn_stream_service import cdn_stream_service
-        try:
-            cdn_info = await cdn_stream_service.resolve_cdn_stream(
-                song_id=entity_id,
-                title=data.get("name") or data.get("title"),
-                artist=data.get("artist") or data.get("subtitle")
-            )
-            if cdn_info:
-                audio_url = cdn_info.get("mp3") or cdn_info.get("stream_url")
-                data["mp3"] = audio_url
-                data["stream_url"] = cdn_info.get("stream_url") or audio_url
-                data["download_url"] = cdn_info.get("download_url") or audio_url
-                data["download_urls"] = cdn_info.get("download_urls", [])
-                data["is_direct_cdn"] = cdn_info.get("is_direct_cdn", True)
-        except Exception:
-            # Non-blocking CDN resolution failure; fallback gracefully
-            pass
-
-        formatted = format_details_response(canonical_type, data)
-        return formatted
+        return format_details_response(canonical_type, data)
 
     elif canonical_type == "playlist":
         if (entity_id == "favorites" or entity_id.startswith("pl_")) and user_id:
@@ -153,6 +145,32 @@ async def fetch_details(
     )
 
 
+async def serve_local_mp3_file(
+    song_id: str,
+    title: str | None = None,
+    artist: str | None = None,
+) -> FileResponse:
+    """
+    Ensures the YouTube audio is downloaded in `media/{song_id}.mp3` (15-minute TTL)
+    and serves it directly with HTTP Range support.
+    """
+    clean_id = media_service.sanitize_song_id(song_id)
+    file_path = await media_service.get_or_download_media(
+        song_id=clean_id,
+        title=title,
+        artist=artist,
+    )
+    media_type = media_service.detect_media_type(file_path)
+    return FileResponse(
+        path=str(file_path),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{clean_id}.mp3"',
+            "Cache-Control": f"public, max-age={settings.MEDIA_TTL_SECONDS}",
+        },
+    )
+
+
 @router.get(
     "",
     response_model=UnifiedDetailsResponse,
@@ -180,7 +198,7 @@ async def get_details(
         user_id=user_id,
         limit=limit,
         song_count=song_count,
-        album_count=album_count
+        album_count=album_count,
     )
     return UnifiedDetailsResponse(success=True, type=canonical_type, data=data)
 
@@ -208,7 +226,7 @@ async def get_details_by_path(
         user_id=user_id,
         limit=limit,
         song_count=song_count,
-        album_count=album_count
+        album_count=album_count,
     )
     return UnifiedDetailsResponse(success=True, type=canonical_type, data=data)
 
@@ -218,6 +236,17 @@ songs_router = APIRouter()
 playlists_router = APIRouter()
 artists_router = APIRouter()
 albums_router = APIRouter()
+
+
+@songs_router.get("/{id}.mp3", summary="Stream Song Audio (.mp3)")
+@songs_router.head("/{id}.mp3", include_in_schema=False)
+async def stream_song_mp3(
+    id: str = Path(..., description="Unique Song ID or YouTube Video ID"),
+):
+    """
+    Downloads (if not cached) and serves the local 15-minute `media/{id}.mp3` file.
+    """
+    return await serve_local_mp3_file(song_id=id)
 
 
 @songs_router.get("/{id}", summary="Get Song Details with Suggested Songs")
@@ -234,37 +263,39 @@ async def get_song_by_id(
     return UnifiedDetailsResponse(success=True, type="song", data=data)
 
 
-@songs_router.get("/{id}/stream", response_model=StreamResponse, summary="Get Direct CDN Audio Stream for Song")
+@songs_router.get("/{id}/stream", response_model=StreamResponse, summary="Get Backend MP3 Media URL for Song")
 async def get_song_stream(
+    request: Request,
     id: str = Path(..., description="Unique Song ID or YouTube Video ID"),
-    title: str | None = Query(None, description="Optional song title for CDN matching"),
-    artist: str | None = Query(None, description="Optional song artist for CDN matching")
+    title: str | None = Query(None, description="Optional song title"),
+    artist: str | None = Query(None, description="Optional song artist"),
 ):
     """
-    Retrieves direct CDN audio links (e.g., JioSaavn CDN / MP3 / M4A) rather than scraping YouTube.
-    Safest & fastest streaming method on Render with zero YouTube bot checks or IP blockages.
+    Downloads the YouTube song into the local `media/` folder (valid for 15 minutes
+    and auto-deleted afterwards) and returns its `.mp3` URL on our server base URL.
     """
-    from app.services.cdn_stream_service import cdn_stream_service
-    cdn_info = await cdn_stream_service.resolve_cdn_stream(song_id=id, title=title, artist=artist)
-    if not cdn_info:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Direct CDN audio stream not found for song '{id}'"
-        )
+    clean_id = extract_youtube_video_id(id.removesuffix(".mp3"))
+    await media_service.get_or_download_media(song_id=clean_id, title=title, artist=artist)
+    cdn_info = await cdn_stream_service.resolve_cdn_stream(song_id=clean_id, title=title, artist=artist) or {}
+
+    base_url = get_public_base_url(request)
+    mp3_url = build_mp3_endpoint_url(clean_id, base_url=base_url)
     return StreamResponse(
         success=True,
         data=StreamData(
-            id=cdn_info.get("id", id),
-            title=cdn_info.get("title", ""),
-            artist=cdn_info.get("artist"),
-            mp3=cdn_info.get("mp3") or cdn_info["stream_url"],
-            stream_url=cdn_info["stream_url"],
-            download_url=cdn_info["download_url"],
-            download_urls=cdn_info.get("download_urls", []),
-            quality=cdn_info.get("quality", "320kbps"),
+            id=cdn_info.get("id", clean_id),
+            title=cdn_info.get("title", title or ""),
+            artist=cdn_info.get("artist") or artist,
+            mp3=mp3_url,
+            direct_url=mp3_url,
+            stream_url=mp3_url,
+            download_url=mp3_url,
+            download_urls=[{"quality": cdn_info.get("quality", "128kbps"), "url": mp3_url}],
+            quality=cdn_info.get("quality", "128kbps"),
             format=cdn_info.get("format", "m4a"),
-            source=cdn_info.get("source", "saavn_cdn"),
-            is_direct_cdn=cdn_info.get("is_direct_cdn", True),
+            source=cdn_info.get("source", "youtube_audio"),
+            is_direct_cdn=True,
+            expires_in_seconds=media_service.ttl_seconds,
         )
     )
 
@@ -274,13 +305,14 @@ stream_router = APIRouter()
 
 @stream_router.get("", response_model=StreamResponse, summary="Resolve YouTube URL or ID to MP3 Audio Stream")
 async def get_direct_stream_by_url(
+    request: Request,
     url: str | None = Query(None, description="Full YouTube / YouTube Music watch URL"),
     id: str | None = Query(None, description="Unique Song ID or YouTube Video ID"),
-    title: str | None = Query(None, description="Optional song title for CDN matching"),
-    artist: str | None = Query(None, description="Optional song artist for CDN matching"),
+    title: str | None = Query(None, description="Optional song title"),
+    artist: str | None = Query(None, description="Optional song artist"),
 ):
     """
-    Resolves a YouTube URL or Song ID into a playable audio stream (`mp3` / `stream_url`)
+    Resolves a YouTube URL or Song ID into a backend `.mp3` stream URL
     using a 5-minute in-memory cache without storing audio files on the server.
     """
     target = (url or id or "").strip()
@@ -289,19 +321,33 @@ async def get_direct_stream_by_url(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Either 'url' or 'id' query parameter is required",
         )
-    return await get_song_stream(id=target, title=title, artist=artist)
+    return await get_song_stream(request=request, id=target, title=title, artist=artist)
 
 
-@stream_router.get("/{id}", response_model=StreamResponse, summary="Get Direct CDN Audio Stream")
-async def get_direct_stream_by_id(
+@stream_router.get("/{id}.mp3", summary="Stream YouTube Audio as .mp3")
+@stream_router.head("/{id}.mp3", include_in_schema=False)
+async def stream_audio_mp3(
     id: str = Path(..., description="Unique Song ID or YouTube Video ID"),
-    title: str | None = Query(None, description="Optional song title for CDN matching"),
-    artist: str | None = Query(None, description="Optional song artist for CDN matching")
 ):
     """
-    Direct alias endpoint to retrieve CDN audio stream.
+    Downloads (if not cached) and serves the local 15-minute `media/{id}.mp3` file.
     """
-    return await get_song_stream(id=id, title=title, artist=artist)
+    return await serve_local_mp3_file(song_id=id)
+
+
+@stream_router.get("/{id:path}", response_model=StreamResponse, summary="Get Backend MP3 Audio Stream Metadata")
+async def get_direct_stream_by_id(
+    request: Request,
+    id: str = Path(..., description="Unique Song ID, YouTube Video ID, or YouTube URL"),
+    v: str | None = Query(None, description="Optional YouTube video ID if full watch URL was passed in path"),
+    title: str | None = Query(None, description="Optional song title"),
+    artist: str | None = Query(None, description="Optional song artist"),
+):
+    """
+    Direct alias endpoint to retrieve backend `.mp3` stream URL metadata.
+    """
+    target = f"{id}?v={v}" if v and id.startswith(("http://", "https://")) and "v=" not in id else id
+    return await get_song_stream(request=request, id=target, title=title, artist=artist)
 
 
 @playlists_router.get("/{id}", summary="Get Playlist Details")
@@ -328,7 +374,7 @@ async def get_artist_by_id(
         entity_type="artist",
         entity_id=id,
         song_count=song_count,
-        album_count=album_count
+        album_count=album_count,
     )
     return UnifiedDetailsResponse(success=True, type="artist", data=data)
 

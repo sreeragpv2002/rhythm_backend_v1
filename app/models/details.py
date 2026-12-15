@@ -21,6 +21,7 @@ class SongDetailsData(BaseModel):
     lyrics_id: str | None = None
     url: str | None = None
     mp3: str | None = Field(default=None, description="Temporary direct audio stream URL (5-min memory cache)")
+    direct_url: str | None = Field(default=None, description="Direct playable audio link (same as mp3/stream_url)")
     copyright: str | None = None
     album: dict[str, Any] | None = None
     artists: dict[str, Any] | None = None
@@ -44,13 +45,15 @@ class StreamData(BaseModel):
     title: str = Field(..., description="Song title")
     artist: str | None = Field(default=None, description="Artist name")
     mp3: str | None = Field(default=None, description="Temporary direct audio stream URL (5-min memory cache)")
+    direct_url: str | None = Field(default=None, description="Direct playable audio link (same as mp3/stream_url)")
     stream_url: str = Field(..., description="Direct CDN audio stream URL (MP3 / M4A)")
     download_url: str = Field(..., description="Direct CDN audio download URL")
     download_urls: list[dict[str, str]] = Field(default_factory=list, description="Available qualities from 12kbps to 320kbps")
     quality: str = Field(default="320kbps", description="Audio stream bitrate quality")
     format: str = Field(default="m4a", description="Audio container format: m4a or mp3")
-    source: str = Field(default="saavn_cdn", description="Streaming CDN provider")
-    is_direct_cdn: bool = Field(default=True, description="Direct CDN playback flag")
+    source: str = Field(default="youtube_audio", description="Audio stream provider")
+    is_direct_cdn: bool = Field(default=True, description="Direct playback flag")
+    expires_in_seconds: int = Field(default=900, description="Seconds until temporary local media file expires (15 minutes)")
 
 
 class StreamResponse(BaseModel):

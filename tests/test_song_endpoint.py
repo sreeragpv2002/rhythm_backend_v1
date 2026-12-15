@@ -19,7 +19,7 @@ def main():
     assert body["data"]["id"] == "HaU84TfH9nU"
     assert body["data"]["url"] == "https://music.youtube.com/watch?v=HaU84TfH9nU"
     assert "mp3" not in body, "mp3 should not be in response root"
-    assert body["data"].get("mp3") == body["data"].get("stream_url")
+    assert "mp3" not in body["data"], "mp3 should not be in song data"
     print("All live endpoint assertions verified successfully!")
 
 if __name__ == "__main__":
