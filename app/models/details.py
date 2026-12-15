@@ -20,6 +20,7 @@ class SongDetailsData(BaseModel):
     has_lyrics: bool | None = False
     lyrics_id: str | None = None
     url: str | None = None
+    mp3: str | None = Field(default=None, description="Temporary direct audio stream URL (5-min memory cache)")
     copyright: str | None = None
     album: dict[str, Any] | None = None
     artists: dict[str, Any] | None = None
@@ -42,6 +43,7 @@ class StreamData(BaseModel):
     id: str = Field(..., description="Song ID")
     title: str = Field(..., description="Song title")
     artist: str | None = Field(default=None, description="Artist name")
+    mp3: str | None = Field(default=None, description="Temporary direct audio stream URL (5-min memory cache)")
     stream_url: str = Field(..., description="Direct CDN audio stream URL (MP3 / M4A)")
     download_url: str = Field(..., description="Direct CDN audio download URL")
     download_urls: list[dict[str, str]] = Field(default_factory=list, description="Available qualities from 12kbps to 320kbps")

@@ -93,8 +93,9 @@ def format_home_item(item: dict[str, Any], default_type: str = "song", rank: int
         duration=item.get("duration"),
         duration_formatted=item.get("duration_formatted"),
         url=url,
-        stream_url=item.get("stream_url"),
-        download_url=item.get("download_url"),
+        mp3=item.get("mp3") or item.get("stream_url"),
+        stream_url=item.get("stream_url") or item.get("mp3"),
+        download_url=item.get("download_url") or item.get("mp3"),
     )
 
 

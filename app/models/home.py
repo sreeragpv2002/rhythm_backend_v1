@@ -17,13 +17,17 @@ class HomeItem(BaseModel):
     duration: int | None = Field(default=None, description="Duration in seconds")
     duration_formatted: str | None = Field(default=None, description="Duration formatted (e.g. '3:45')")
     url: str | None = Field(default=None, description="Direct watch / playback URL")
+    mp3: str | None = Field(
+        default=None,
+        description="Temporary direct audio stream URL (cached in memory for 5 minutes, not stored on server)",
+    )
     stream_url: str | None = Field(
         default=None,
-        description="Direct CDN audio stream URL (MP3/M4A); null in list/search responses and resolved via /songs/{id}/stream",
+        description="Direct CDN audio stream URL (MP3/M4A)",
     )
     download_url: str | None = Field(
         default=None,
-        description="Direct CDN audio download URL; null in list/search responses and resolved via /songs/{id}/stream",
+        description="Direct CDN audio download URL",
     )
 
 

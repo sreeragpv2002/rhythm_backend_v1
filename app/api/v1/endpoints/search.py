@@ -5,6 +5,7 @@ from fastapi import APIRouter, Query
 from app.api.v1.endpoints.home import format_home_item
 from app.models.home import HomeItem
 from app.models.search import PlaylistsListResponse, SearchResponse, SearchResults, SongsListResponse
+from app.services.cdn_stream_service import cdn_stream_service
 from app.services.ytmusic_service import ytmusic_service
 
 router = APIRouter()
@@ -25,6 +26,7 @@ def _section_to_items(section: Any, default_type: str) -> list[HomeItem]:
 async def universal_search(
     query: str = Query(..., min_length=1, description="Search term"),
     limit: int = Query(10, ge=1, le=50, description="Max results per section (1-50)"),
+    include_streams: bool = Query(True, description="Resolve temporary mp3/stream URLs into 5-minute cache"),
 ):
     """
     Performs a universal search across **songs, albums, artists, and playlists**
@@ -38,13 +40,16 @@ async def universal_search(
     - **top_query** – top query result (if available)
     """
     raw = await ytmusic_service.universal_search(query=query, limit=limit)
+    raw_songs = raw.get("songs") or []
+    if include_streams and isinstance(raw_songs, list) and raw_songs:
+        raw_songs = await cdn_stream_service.enrich_songs_with_streams(raw_songs)
 
     results = SearchResults(
-        songs=_section_to_items(raw.get("songs"), "song"),
+        songs=_section_to_items(raw_songs, "song"),
         albums=_section_to_items(raw.get("albums"), "album"),
         artists=_section_to_items(raw.get("artists"), "artist"),
         playlists=_section_to_items(raw.get("playlists"), "playlist"),
-        top_query=_section_to_items(raw.get("topQuery"), "song"),
+        top_query=_section_to_items(raw_songs[:1] if raw_songs else raw.get("topQuery"), "song"),
     )
 
     return SearchResponse(success=True, query=query, data=results)
@@ -55,14 +60,17 @@ async def search_songs(
     query: str = Query(..., min_length=1, description="Search term"),
     limit: int = Query(10, ge=1, le=50, description="Max number of songs to return (1-50)"),
     language: str | None = Query(None, description="Optional language filter (e.g. 'hindi', 'english')"),
+    include_streams: bool = Query(True, description="Resolve temporary mp3/stream URLs into 5-minute cache"),
 ):
     """
     Returns a flat list of **songs** matching the search query from YouTube Music.
 
     - Use `language` to narrow results to a specific language.
-    - Results are cached for 1 day.
+    - Resolves temporary `mp3` / `stream_url` links cached in memory for 5 minutes when `include_streams=true`.
     """
     raw = await ytmusic_service.search_songs(query=query, limit=limit, language=language)
+    if include_streams and raw:
+        raw = await cdn_stream_service.enrich_songs_with_streams(raw)
     songs = [format_home_item(item, "song") for item in raw]
     return SongsListResponse(
         success=True,

@@ -132,7 +132,19 @@ class TestCIOffline(unittest.TestCase):
             ],
         }
 
-        with patch("app.services.ytmusic_service.ytmusic_service.get_song_details_with_suggestions", return_value=mock_song_data):
+        mock_cdn_info = {
+            "id": "HaU84TfH9nU",
+            "mp3": "https://aac.saavncdn.com/123/adyam_thammil_320.mp4",
+            "stream_url": "https://aac.saavncdn.com/123/adyam_thammil_320.mp4",
+            "download_url": "https://aac.saavncdn.com/123/adyam_thammil_320.mp4",
+            "download_urls": [{"quality": "320kbps", "url": "https://aac.saavncdn.com/123/adyam_thammil_320.mp4"}],
+            "is_direct_cdn": True,
+        }
+
+        with (
+            patch("app.services.ytmusic_service.ytmusic_service.get_song_details_with_suggestions", return_value=mock_song_data),
+            patch("app.services.cdn_stream_service.cdn_stream_service.resolve_cdn_stream", return_value=mock_cdn_info),
+        ):
             response = self.client.get("/api/v1/songs/HaU84TfH9nU?limit=50")
             self.assertEqual(response.status_code, 200)
             body = response.json()
@@ -144,7 +156,8 @@ class TestCIOffline(unittest.TestCase):
             data = body.get("data", {})
             self.assertEqual(data.get("id"), "HaU84TfH9nU")
             self.assertEqual(data.get("url"), "https://music.youtube.com/watch?v=HaU84TfH9nU")
-            self.assertNotIn("mp3", data, "mp3 stream URL field must not be present in song data")
+            self.assertEqual(data.get("mp3"), "https://aac.saavncdn.com/123/adyam_thammil_320.mp4")
+            self.assertEqual(data.get("stream_url"), "https://aac.saavncdn.com/123/adyam_thammil_320.mp4")
             self.assertEqual(data.get("name"), "Adyam Thammil")
             self.assertEqual(len(data.get("suggested_songs", [])), 1)
 
@@ -161,16 +174,20 @@ class TestCIOffline(unittest.TestCase):
             "name": "Adyam Thammil",
             "url": "https://music.youtube.com/watch?v=HaU84TfH9nU",
             "mp3": "https://temp-expiring-stream.googlevideo.com/videoplayback",
+            "stream_url": "https://temp-expiring-stream.googlevideo.com/videoplayback",
+            "download_url": "https://temp-expiring-stream.googlevideo.com/videoplayback",
+            "download_urls": [{"quality": "320kbps", "url": "https://temp"}],
         }
 
-        # 1. Test save_recent_play strips mp3
+        # 1. Test save_recent_play strips temporary stream fields
         with patch("core.firebase.get_firestore_db", return_value=mock_db):
             save_recent_play("test_user", song_with_mp3)
             call_args = mock_doc_ref.set.call_args[0][0]
-            self.assertNotIn("mp3", call_args, "mp3 must not be saved to Firestore in recent_plays")
+            for temp_field in ("mp3", "stream_url", "download_url", "download_urls"):
+                self.assertNotIn(temp_field, call_args, f"{temp_field} must not be saved to Firestore in recent_plays")
             self.assertEqual(call_args["id"], "HaU84TfH9nU")
 
-        # 2. Test add_song_to_playlist strips mp3
+        # 2. Test add_song_to_playlist strips temporary stream fields
         mock_pl_doc = MagicMock()
         mock_pl_doc.exists = True
         mock_db.collection.return_value.document.return_value.collection.return_value.document.return_value = mock_pl_doc
@@ -179,13 +196,15 @@ class TestCIOffline(unittest.TestCase):
         with patch("core.firebase.get_firestore_db", return_value=mock_db):
             add_song_to_playlist("test_user", "pl_test", song_with_mp3)
             call_args = mock_doc_ref.set.call_args[0][0]
-            self.assertNotIn("mp3", call_args, "mp3 must not be saved to Firestore in playlists")
+            for temp_field in ("mp3", "stream_url", "download_url", "download_urls"):
+                self.assertNotIn(temp_field, call_args, f"{temp_field} must not be saved to Firestore in playlists")
 
     def test_direct_cdn_stream_endpoint(self):
         mock_cdn_info = {
             "id": "HaU84TfH9nU",
             "title": "Adyam Thammil",
             "artist": "Haricharan",
+            "mp3": "https://aac.saavncdn.com/123/adyam_thammil_320.mp4",
             "stream_url": "https://aac.saavncdn.com/123/adyam_thammil_320.mp4",
             "download_url": "https://aac.saavncdn.com/123/adyam_thammil_320.mp4",
             "download_urls": [{"quality": "320kbps", "url": "https://aac.saavncdn.com/123/adyam_thammil_320.mp4"}],
@@ -199,9 +218,19 @@ class TestCIOffline(unittest.TestCase):
             self.assertEqual(res.status_code, 200)
             data = res.json()
             self.assertTrue(data.get("success"))
+            self.assertEqual(data["data"]["mp3"], "https://aac.saavncdn.com/123/adyam_thammil_320.mp4")
             self.assertEqual(data["data"]["stream_url"], "https://aac.saavncdn.com/123/adyam_thammil_320.mp4")
             self.assertEqual(data["data"]["source"], "saavn_cdn")
             self.assertTrue(data["data"]["is_direct_cdn"])
+
+            # Also verify /api/v1/stream?url=<youtube_url>
+            res_url = self.client.get("/api/v1/stream?url=https://www.youtube.com/watch?v=HaU84TfH9nU")
+            self.assertEqual(res_url.status_code, 200)
+            self.assertEqual(res_url.json()["data"]["mp3"], "https://aac.saavncdn.com/123/adyam_thammil_320.mp4")
+
+        # Missing url and id -> 400
+        res_bad = self.client.get("/api/v1/stream")
+        self.assertEqual(res_bad.status_code, 400)
 
     def test_search_candidates_generation(self):
         from app.services.cdn_stream_service import (
@@ -249,7 +278,16 @@ class TestCIOffline(unittest.TestCase):
                 "url": "https://music.youtube.com/watch?v=-76FUKpIz_g",
             }
         ]
-        with patch("app.services.ytmusic_service.ytmusic_service.search_songs", return_value=mock_results):
+        mock_stream = {
+            "id": "-76FUKpIz_g",
+            "mp3": "https://aac.saavncdn.com/999/minnalvala_320.mp4",
+            "stream_url": "https://aac.saavncdn.com/999/minnalvala_320.mp4",
+            "download_url": "https://aac.saavncdn.com/999/minnalvala_320.mp4",
+        }
+        with (
+            patch("app.services.ytmusic_service.ytmusic_service.search_songs", return_value=mock_results),
+            patch("app.services.cdn_stream_service.cdn_stream_service.resolve_cdn_stream", return_value=mock_stream),
+        ):
             res = self.client.get("/api/v1/search/songs?query=top+trending&limit=20")
             self.assertEqual(res.status_code, 200)
             body = res.json()
@@ -258,10 +296,58 @@ class TestCIOffline(unittest.TestCase):
             song = body["songs"][0]
             self.assertEqual(song["id"], "-76FUKpIz_g")
             self.assertEqual(song["url"], "https://music.youtube.com/watch?v=-76FUKpIz_g")
+            self.assertEqual(song["mp3"], "https://aac.saavncdn.com/999/minnalvala_320.mp4")
+            self.assertEqual(song["stream_url"], "https://aac.saavncdn.com/999/minnalvala_320.mp4")
+            self.assertEqual(song["download_url"], "https://aac.saavncdn.com/999/minnalvala_320.mp4")
             self.assertEqual(song["artist"], "Jakes Bejoy, Sid Sriram")
             self.assertEqual(song["duration"], 225)
-            self.assertIsNone(song["stream_url"])
-            self.assertIsNone(song["download_url"])
+
+    def test_youtube_url_extraction_and_five_minute_cache(self):
+        import asyncio
+
+        from app.services.cdn_stream_service import CDNStreamService, extract_youtube_video_id
+        from core.cache import ttl_cache
+        from core.config import settings
+
+        self.assertEqual(settings.STREAM_CACHE_TTL_SECONDS, 300)
+        self.assertEqual(extract_youtube_video_id("https://www.youtube.com/watch?v=iHsObIWkM-s"), "iHsObIWkM-s")
+        self.assertEqual(extract_youtube_video_id("https://music.youtube.com/watch?v=iHsObIWkM-s&list=RD1"), "iHsObIWkM-s")
+        self.assertEqual(extract_youtube_video_id("https://youtu.be/iHsObIWkM-s?si=abc"), "iHsObIWkM-s")
+        self.assertEqual(extract_youtube_video_id("https://www.youtube.com/shorts/iHsObIWkM-s"), "iHsObIWkM-s")
+        self.assertEqual(extract_youtube_video_id("iHsObIWkM-s"), "iHsObIWkM-s")
+
+        ttl_cache.delete("stream_mp3_v1:iHsObIWkM-s")
+        svc = CDNStreamService()
+        saavn_song = {
+            "id": "saavn1",
+            "name": "Test Song",
+            "artist": "Test Artist",
+            "downloadUrl": [{"quality": "320kbps", "url": "https://aac.saavncdn.com/test_320.mp4"}],
+        }
+
+        with (
+            patch.object(svc, "search_saavn_song", return_value=[saavn_song]) as mock_search,
+            patch.object(ttl_cache, "set", wraps=ttl_cache.set) as mock_cache_set,
+        ):
+            first = asyncio.run(
+                svc.resolve_cdn_stream(
+                    song_id="https://music.youtube.com/watch?v=iHsObIWkM-s",
+                    title="Test Song",
+                    artist="Test Artist",
+                )
+            )
+            self.assertIsNotNone(first)
+            self.assertEqual(first["id"], "iHsObIWkM-s")
+            self.assertEqual(first["mp3"], "https://aac.saavncdn.com/test_320.mp4")
+            mock_cache_set.assert_called_once()
+            self.assertEqual(mock_cache_set.call_args.kwargs.get("ttl"), 300)
+
+            # Second call with raw ID hits the 5-minute cache without hitting upstream again
+            second = asyncio.run(svc.resolve_cdn_stream(song_id="iHsObIWkM-s"))
+            self.assertEqual(second["mp3"], "https://aac.saavncdn.com/test_320.mp4")
+            mock_search.assert_called_once()
+
+        ttl_cache.delete("stream_mp3_v1:iHsObIWkM-s")
 
     def test_unplayable_songs_auth_and_validation(self):
         # Missing Authorization header -> 401

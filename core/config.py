@@ -16,8 +16,9 @@ class Settings:
     # JioSaavn API Configuration
     SAAVN_BASE_URL: str = os.getenv("SAAVN_BASE_URL", "https://saavn.sumit.co")
 
-    # Cache Configuration (1 day = 86400 seconds)
+    # Cache Configuration (1 day = 86400s for home, 5 minutes = 300s for stream/mp3 URLs)
     HOME_CACHE_TTL_SECONDS: int = int(os.getenv("HOME_CACHE_TTL_SECONDS", "86400"))
+    STREAM_CACHE_TTL_SECONDS: int = int(os.getenv("STREAM_CACHE_TTL_SECONDS", "300"))
 
     # Firebase Configuration
     FIREBASE_CREDENTIALS_PATH: str = os.getenv(

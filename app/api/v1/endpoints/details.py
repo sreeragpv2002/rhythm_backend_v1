@@ -102,10 +102,12 @@ async def fetch_details(
                 artist=data.get("artist") or data.get("subtitle")
             )
             if cdn_info:
-                data["stream_url"] = cdn_info.get("stream_url")
-                data["download_url"] = cdn_info.get("download_url")
+                audio_url = cdn_info.get("mp3") or cdn_info.get("stream_url")
+                data["mp3"] = audio_url
+                data["stream_url"] = cdn_info.get("stream_url") or audio_url
+                data["download_url"] = cdn_info.get("download_url") or audio_url
                 data["download_urls"] = cdn_info.get("download_urls", [])
-                data["is_direct_cdn"] = True
+                data["is_direct_cdn"] = cdn_info.get("is_direct_cdn", True)
         except Exception:
             # Non-blocking CDN resolution failure; fallback gracefully
             pass
@@ -252,21 +254,42 @@ async def get_song_stream(
     return StreamResponse(
         success=True,
         data=StreamData(
-            id=id,
+            id=cdn_info.get("id", id),
             title=cdn_info.get("title", ""),
             artist=cdn_info.get("artist"),
+            mp3=cdn_info.get("mp3") or cdn_info["stream_url"],
             stream_url=cdn_info["stream_url"],
             download_url=cdn_info["download_url"],
             download_urls=cdn_info.get("download_urls", []),
             quality=cdn_info.get("quality", "320kbps"),
             format=cdn_info.get("format", "m4a"),
-            source="saavn_cdn",
-            is_direct_cdn=True,
+            source=cdn_info.get("source", "saavn_cdn"),
+            is_direct_cdn=cdn_info.get("is_direct_cdn", True),
         )
     )
 
 
 stream_router = APIRouter()
+
+
+@stream_router.get("", response_model=StreamResponse, summary="Resolve YouTube URL or ID to MP3 Audio Stream")
+async def get_direct_stream_by_url(
+    url: str | None = Query(None, description="Full YouTube / YouTube Music watch URL"),
+    id: str | None = Query(None, description="Unique Song ID or YouTube Video ID"),
+    title: str | None = Query(None, description="Optional song title for CDN matching"),
+    artist: str | None = Query(None, description="Optional song artist for CDN matching"),
+):
+    """
+    Resolves a YouTube URL or Song ID into a playable audio stream (`mp3` / `stream_url`)
+    using a 5-minute in-memory cache without storing audio files on the server.
+    """
+    target = (url or id or "").strip()
+    if not target:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either 'url' or 'id' query parameter is required",
+        )
+    return await get_song_stream(id=target, title=title, artist=artist)
 
 
 @stream_router.get("/{id}", response_model=StreamResponse, summary="Get Direct CDN Audio Stream")
